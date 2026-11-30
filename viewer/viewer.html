@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlackBox replay</title>
+<style>
+  :root { --bg:#0f1316; --panel:#171d21; --line:#2a3238; --text:#d8dde0; --dim:#8a959c; --me:#4fc3f7; --kill:#ffd54f; --death:#ef5350; --hit:#ff7043; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; height:100vh; display:grid; grid-template:auto 1fr auto / 1fr 340px; }
+  header { grid-column:1/3; padding:10px 16px; border-bottom:1px solid var(--line); display:flex; gap:24px; align-items:baseline; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .stat b { color:#fff; }
+  #view { position:relative; overflow:hidden; background:#0b0e10; cursor:grab; }
+  #view.drag { cursor:grabbing; }
+  #view > svg { width:100%; height:100%; display:block; }
+  aside { border-left:1px solid var(--line); background:var(--panel); overflow-y:auto; }
+  aside h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:14px 14px 6px; }
+  #verdict { margin:0 14px 10px; padding:10px; border:1px solid var(--line); border-radius:6px; }
+  #events { list-style:none; margin:0; padding:0; }
+  #events li { padding:6px 14px; border-top:1px solid var(--line); cursor:pointer; display:flex; gap:8px; }
+  #events li:hover { background:#1e262b; }
+  #events li.past { opacity:.55; }
+  #events .tm { color:var(--dim); font-variant-numeric:tabular-nums; min-width:44px; }
+  .k-kill { color:var(--kill); } .k-hit { color:var(--hit); } .k-death { color:var(--death); } .k-other { color:var(--dim); }
+  footer { grid-column:1/3; display:flex; gap:12px; align-items:center; padding:8px 16px; border-top:1px solid var(--line); }
+  footer input[type=range] { flex:1; }
+  button, select { background:#222a30; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 10px; font:inherit; }
+  #clock { font-variant-numeric:tabular-nums; min-width:110px; }
+  .legend { display:flex; gap:12px; font-size:12px; color:var(--dim); }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:4px; vertical-align:-1px; }
+  label { font-size:12px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">BlackBox replay</h1>
+  <span class="stat" id="when"></span>
+  <span class="stat">Duration <b id="dur"></b></span>
+  <span class="stat">Kills <b id="kills"></b></span>
+  <span class="stat">Hits taken <b id="hits"></b></span>
+  <span class="legend" id="legend"></span>
+</header>
+<div id="view"><!--BB_SVG--></div>
+<aside>
+  <h2>Verdict</h2>
+  <div id="verdict"></div>
+  <h2>Timeline <label><input type="checkbox" id="showOthers"> show bot-vs-bot deaths</label></h2>
+  <ul id="events"></ul>
+</aside>
+<footer>
+  <button id="play">Play</button>
+  <select id="speed"><option>1</option><option>5</option><option selected>15</option><option>60</option></select><label>x speed</label>
+  <input type="range" id="scrub" min="0" step="0.1" value="0">
+  <span id="clock"></span>
+</footer>
+<script>
+const RAID = /*BB_DATA*/null;
+const MAP = /*BB_MAP*/null;
+
+// ---- who's who ------------------------------------------------------------
+// Sort everyone else in the raid into a category; the category picks the dot colour.
+// p = { name, side: "Usec"|"Bear"|"Savage", role: e.g. "assault", "marksman", "pmcUSEC", "bossKilla", "followerTagilla", "exUsec", "pmcBot", level, ai }
+const COLORS = { pmc:'#e57373', scav:'#ffb74d', boss:'#ba68c8', raider:'#f06292', player:'#4fc3f7', other:'#9e9e9e' };
+function classify(p) {
+  if (!p) return 'other';
+  if (!p.ai) return 'player';
+  const role = (p.role || '').toLowerCase();
+  if (role.startsWith('boss') || role.startsWith('follower') || role.startsWith('sectant')) return 'boss';
+  if (role === 'pmcbot' || role === 'exusec' || role.startsWith('arena')) return 'raider';
+  if (role.startsWith('pmc') || p.side === 'Usec' || p.side === 'Bear') return 'pmc';
+  if (p.side === 'Savage') return 'scav';
+  return 'other';
+}
+
+// ---- map geometry ---------------------------------------------------------
+const NS = 'http://www.w3.org/2000/svg';
+const view = document.getElementById('view');
+let svg = view.querySelector('svg');
+if (!svg) { svg = document.createElementNS(NS, 'svg'); view.appendChild(svg); }
+svg.removeAttribute('width'); svg.removeAttribute('height');
+svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+
+// Game (x, z) -> SVG units. Dynamic Maps draws each map's art rotated by CoordinateRotation,
+// so rotate the game point the same way, then scale the rotated bounds onto the image.
+let toSvg, W, H;
+(function setup() {
+  let vb = (svg.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
+  if (MAP && vb.length === 4) {
+    W = vb[2]; H = vb[3];
+    const a = (MAP.rotation || 0) * Math.PI / 180, c = Math.round(Math.cos(a) * 1e6) / 1e6, s = Math.round(Math.sin(a) * 1e6) / 1e6;
+    const rot = (x, z) => [x * c - z * s, x * s + z * c];
+    const b = MAP.bounds, corners = [rot(b.Min.x, b.Min.y), rot(b.Max.x, b.Max.y), rot(b.Min.x, b.Max.y), rot(b.Max.x, b.Min.y)];
+    const umin = Math.min(...corners.map(p => p[0])), umax = Math.max(...corners.map(p => p[0]));
+    const vmin = Math.min(...corners.map(p => p[1])), vmax = Math.max(...corners.map(p => p[1]));
+    toSvg = (x, z) => { const [u, v] = rot(x, z); return [vb[0] + (u - umin) / (umax - umin) * W, vb[1] + (vmax - v) / (vmax - vmin) * H]; };
+  } else {
+    // No map art: fit everything recorded into a plain square.
+    const pts = RAID.path.map(p => [p[1], p[3]]).concat(RAID.bots.flatMap(f => f.p.map(q => [q[1], q[3]])));
+    const xs = pts.map(p => p[0]), zs = pts.map(p => p[1]);
+    const x0 = Math.min(...xs) - 20, x1 = Math.max(...xs) + 20, z0 = Math.min(...zs) - 20, z1 = Math.max(...zs) + 20, size = Math.max(x1 - x0, z1 - z0);
+    W = H = 1000; svg.setAttribute('viewBox', '0 0 1000 1000'); vb = [0, 0, 1000, 1000];
+    toSvg = (x, z) => [(x - x0) / size * 1000, (z1 - z) / size * 1000];
+  }
+})();
+const unit = Math.max(W, H) / 600;   // marker size that reads well at full-map zoom
+const el = (t, a, parent) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); (parent || overlay).appendChild(e); return e; };
+const overlay = document.createElementNS(NS, 'g'); svg.appendChild(overlay);
+
+// ---- pan & zoom (moves the viewBox) --------------------------------------
+let box = (svg.getAttribute('viewBox')).split(/[\s,]+/).map(Number);
+const setBox = () => svg.setAttribute('viewBox', box.join(' '));
+const toLocal = (ev) => { const r = svg.getBoundingClientRect(), k = Math.max(box[2] / r.width, box[3] / r.height);
+  return [box[0] + (ev.clientX - r.left - (r.width - box[2] / k) / 2) * k, box[1] + (ev.clientY - r.top - (r.height - box[3] / k) / 2) * k]; };
+view.addEventListener('wheel', ev => { ev.preventDefault(); const [mx, my] = toLocal(ev), f = ev.deltaY > 0 ? 1.2 : 1 / 1.2;
+  box = [mx - (mx - box[0]) * f, my - (my - box[1]) * f, box[2] * f, box[3] * f]; setBox(); }, { passive: false });
+let drag = null;
+view.addEventListener('mousedown', ev => { drag = toLocal(ev); view.classList.add('drag'); });
+addEventListener('mouseup', () => { drag = null; view.classList.remove('drag'); });
+addEventListener('mousemove', ev => { if (!drag) return; const [mx, my] = toLocal(ev); box[0] -= mx - drag[0]; box[1] -= my - drag[1]; setBox(); });
+
+// ---- static layers --------------------------------------------------------
+const P = RAID.people, ME = RAID.me;
+const nameOf = i => i < 0 ? 'unknown' : (P[i].ai && P[i].role ? P[i].name + ' (' + P[i].role + ')' : P[i].name);
+const weapon = id => id ? (RAID.names[id] || 'unknown weapon') : null;
+const fmt = t => { t = Math.max(0, t); return Math.floor(t / 60) + ':' + String(Math.floor(t % 60)).padStart(2, '0'); };
+const dist = (a, b) => a && b ? Math.round(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])) : null;
+
+const fullPath = RAID.path.map(p => toSvg(p[1], p[3]).join(',')).join(' ');
+el('polyline', { points: fullPath, fill: 'none', stroke: '#4fc3f7', 'stroke-opacity': .18, 'stroke-width': unit * 1.2 });
+const walked = el('polyline', { fill: 'none', stroke: 'var(--me)', 'stroke-width': unit * 1.6, 'stroke-linejoin': 'round' });
+const shotLayer = el('g', {}), deathLayer = el('g', {}), botLayer = el('g', {});
+const meDot = el('g', {});
+el('circle', { r: unit * 3.2, fill: 'var(--me)', stroke: '#000', 'stroke-width': unit * .6 }, meDot);
+const heading = el('line', { x1: 0, y1: 0, x2: 0, y2: -unit * 9, stroke: 'var(--me)', 'stroke-width': unit * 1.2 }, meDot);
+
+// ---- events list & verdict ------------------------------------------------
+const myDeath = RAID.deaths.find(d => d.victim === ME);
+const myKills = RAID.deaths.filter(d => d.killer === ME && d.victim !== ME);
+const dmgTaken = RAID.hits.reduce((s, h) => s + h.dmg, 0);
+document.getElementById('title').textContent = 'BlackBox: ' + ((MAP && MAP.name) || RAID.map);
+document.getElementById('when').textContent = RAID.started;
+document.getElementById('dur').textContent = fmt(RAID.duration);
+document.getElementById('kills').textContent = myKills.length;
+document.getElementById('hits').textContent = RAID.hits.length + ' (' + Math.round(dmgTaken) + ' dmg)';
+document.getElementById('legend').innerHTML = Object.entries(COLORS).map(([k, c]) => `<span><i style="background:${c}"></i>${k}</span>`).join('');
+
+const verdict = document.getElementById('verdict');
+if (myDeath) {
+  const before = RAID.hits.filter(h => h.t >= myDeath.t - 10 && h.t <= myDeath.t);
+  const shooters = [...new Set(before.map(h => nameOf(h.by)))];
+  verdict.innerHTML = `<b class="k-death">Killed</b> at ${fmt(myDeath.t)} by <b>${nameOf(myDeath.killer)}</b>` +
+    (weapon(myDeath.weapon) ? ` with ${weapon(myDeath.weapon)}` : '') + ` (${myDeath.part}` +
+    (dist(myDeath.at, myDeath.from) != null ? `, ${dist(myDeath.at, myDeath.from)} m` : '') + `).<br>` +
+    `In the last 10 s you took <b>${before.length}</b> hit(s), ${Math.round(before.reduce((s, h) => s + h.dmg, 0))} damage, from ${shooters.length ? shooters.join(', ') : 'no one recorded'}.`;
+} else {
+  verdict.innerHTML = `<b style="color:#81c784">Survived</b> (or left the raid). ${myKills.length} kill(s), ${RAID.hits.length} hit(s) taken.`;
+}
+
+const items = [];
+for (const d of RAID.deaths) {
+  const kind = d.victim === ME ? 'death' : d.killer === ME ? 'kill' : 'other';
+  const text = kind === 'death' ? `You died: ${nameOf(d.killer)}` : kind === 'kill' ? `You killed ${nameOf(d.victim)}` : `${nameOf(d.killer)} killed ${nameOf(d.victim)}`;
+  items.push({ t: d.t, kind, text: text + (weapon(d.weapon) ? ` (${weapon(d.weapon)}, ${d.part})` : ` (${d.part})`) });
+}
+for (const h of RAID.hits) items.push({ t: h.t, kind: 'hit', text: `Hit by ${nameOf(h.by)}: ${Math.round(h.dmg)} to ${h.part}` + (dist(h.at, h.from) != null ? `, ${dist(h.at, h.from)} m` : '') });
+items.sort((a, b) => a.t - b.t);
+const list = document.getElementById('events'), showOthers = document.getElementById('showOthers');
+function renderList() {
+  list.innerHTML = '';
+  for (const it of items) {
+    if (it.kind === 'other' && !showOthers.checked) continue;
+    const li = document.createElement('li'); li.dataset.t = it.t;
+    li.innerHTML = `<span class="tm">${fmt(it.t)}</span><span class="k-${it.kind}">${it.text}</span>`;
+    li.onclick = () => seek(Math.max(0, it.t - 5));
+    list.appendChild(li);
+  }
+}
+showOthers.onchange = () => { renderList(); draw(); };
+renderList();
+
+// ---- playback -------------------------------------------------------------
+const scrub = document.getElementById('scrub'), clock = document.getElementById('clock'), playBtn = document.getElementById('play');
+scrub.max = RAID.duration;
+let now = 0, playing = false, last = 0;
+const lerp = (a, b, f) => a + (b - a) * f;
+
+function meAt(t) {
+  const p = RAID.path; if (!p.length) return null;
+  let i = p.findIndex(q => q[0] > t); if (i === -1) return p[p.length - 1]; if (i === 0) return p[0];
+  const a = p[i - 1], b = p[i], f = (t - a[0]) / (b[0] - a[0]);
+  return [t, lerp(a[1], b[1], f), lerp(a[2], b[2], f), lerp(a[3], b[3], f), b[4]];
+}
+function botsAt(t) {
+  const F = RAID.bots; let i = F.findIndex(f => f.t > t);
+  if (i === -1) return F.length ? F[F.length - 1].p : []; if (i === 0) return F[0].p;
+  const a = F[i - 1], b = F[i], f = (t - a.t) / (b.t - a.t), next = new Map(b.p.map(q => [q[0], q]));
+  return a.p.map(q => { const n = next.get(q[0]); return n ? [q[0], lerp(q[1], n[1], f), lerp(q[2], n[2], f), lerp(q[3], n[3], f)] : q; });
+}
+
+function draw() {
+  scrub.value = now; clock.textContent = fmt(now) + ' / ' + fmt(RAID.duration);
+  walked.setAttribute('points', RAID.path.filter(p => p[0] <= now).map(p => toSvg(p[1], p[3]).join(',')).join(' '));
+  const m = meAt(now);
+  if (m) { const [x, y] = toSvg(m[1], m[3]); meDot.setAttribute('transform', `translate(${x} ${y})`);
+    const [hx, hy] = toSvg(m[1] + Math.sin(m[4] * Math.PI / 180) * 10, m[3] + Math.cos(m[4] * Math.PI / 180) * 10);
+    heading.setAttribute('x2', hx - x); heading.setAttribute('y2', hy - y); }
+  meDot.style.display = myDeath && now > myDeath.t ? 'none' : '';
+
+  botLayer.innerHTML = '';
+  const dead = new Set(RAID.deaths.filter(d => d.t <= now).map(d => d.victim));
+  for (const q of botsAt(now)) {
+    if (dead.has(q[0])) continue;
+    const [x, y] = toSvg(q[1], q[3]);
+    el('circle', { cx: x, cy: y, r: unit * 2.4, fill: COLORS[classify(P[q[0]])] || COLORS.other, stroke: '#000', 'stroke-width': unit * .4 }, botLayer)
+      .appendChild(document.createElementNS(NS, 'title')).textContent = nameOf(q[0]);
+  }
+
+  shotLayer.innerHTML = '';
+  for (const h of RAID.hits) {
+    if (!h.from || h.t > now || h.t < now - 4) continue;
+    const [x1, y1] = toSvg(h.from[0], h.from[2]), [x2, y2] = toSvg(h.at[0], h.at[2]);
+    el('line', { x1, y1, x2, y2, stroke: 'var(--hit)', 'stroke-width': unit * 1.1, 'stroke-opacity': 1 - (now - h.t) / 4 }, shotLayer);
+  }
+
+  deathLayer.innerHTML = '';
+  for (const d of RAID.deaths) {
+    if (d.t > now) continue;
+    const kind = d.victim === ME ? 'death' : d.killer === ME ? 'kill' : 'other';
+    if (kind === 'other' && !showOthers.checked) continue;
+    const [x, y] = toSvg(d.at[0], d.at[2]), s = unit * (kind === 'other' ? 2.5 : 4.5);
+    const color = kind === 'death' ? 'var(--death)' : kind === 'kill' ? 'var(--kill)' : '#9e9e9e';
+    el('path', { d: `M${x - s},${y - s}L${x + s},${y + s}M${x - s},${y + s}L${x + s},${y - s}`, stroke: color, 'stroke-width': unit * 1.4 }, deathLayer)
+      .appendChild(document.createElementNS(NS, 'title')).textContent = items.find(i => i.t === d.t)?.text || '';
+    if (kind !== 'other' && d.from) { const [fx, fy] = toSvg(d.from[0], d.from[2]);
+      el('line', { x1: fx, y1: fy, x2: x, y2: y, stroke: color, 'stroke-dasharray': `${unit * 2} ${unit * 2}`, 'stroke-width': unit * .8 }, deathLayer); }
+  }
+  for (const li of list.children) li.classList.toggle('past', +li.dataset.t <= now);
+}
+
+function seek(t) { now = Math.min(Math.max(0, t), RAID.duration); draw(); }
+scrub.oninput = () => seek(+scrub.value);
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? 'Pause' : 'Play'; if (playing && now >= RAID.duration) now = 0; last = performance.now(); };
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); playBtn.click(); } });
+(function tick(ts) {
+  if (playing) { now += (ts - last) / 1000 * +document.getElementById('speed').value;
+    if (now >= RAID.duration) { now = RAID.duration; playing = false; playBtn.textContent = 'Play'; } draw(); }
+  last = ts; requestAnimationFrame(tick);
+})(performance.now());
+seek(myDeath ? Math.max(0, myDeath.t - 30) : 0);
+</script>
+</body>
+</html>
