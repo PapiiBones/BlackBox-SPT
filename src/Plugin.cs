@@ -18,7 +18,7 @@ namespace BlackBox
         const float BotInterval = 2f;      // seconds between samples of everyone else
 
         Raid raid;
-        GameWorld world;
+        GameWorld world, skipWorld;
         Player me;
         float startTime, nextPlayer, nextBot;
 
@@ -29,7 +29,18 @@ namespace BlackBox
 
             if (raid == null)
             {
-                if (main != null && !string.IsNullOrEmpty(gw.LocationId)) Begin(gw, main);
+                if (main == null || gw == skipWorld || string.IsNullOrEmpty(gw.LocationId)) return;
+                if (string.Equals(gw.LocationId, "hideout", StringComparison.OrdinalIgnoreCase)) { skipWorld = gw; return; }
+                try { Begin(gw, main); }
+                catch (Exception e)
+                {
+                    // Never retry every frame: give up on this world until the next one.
+                    Logger.LogError("BlackBox: could not start recording: " + e);
+                    Player.OnPlayerDeadStatic -= OnDead;
+                    main.BeingHitAction -= OnHit;
+                    raid = null; world = null; me = null; ids.Clear();
+                    skipWorld = gw;
+                }
                 return;
             }
             if (gw == null || gw != world || main == null) { Finish(); return; }
@@ -60,12 +71,8 @@ namespace BlackBox
         {
             world = gw; me = main;
             startTime = Time.time; nextPlayer = 0; nextBot = 0;
-            raid = new Raid
-            {
-                map = gw.LocationId,
-                started = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-                me = Who(main)
-            };
+            raid = new Raid { map = gw.LocationId, started = DateTime.Now.ToString("yyyy-MM-dd HH:mm") };
+            raid.me = Who(main);   // Who() adds to raid.people, so raid must exist first
             Player.OnPlayerDeadStatic += OnDead;
             main.BeingHitAction += OnHit;
             Logger.LogInfo("BlackBox: recording " + raid.map);
