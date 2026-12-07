@@ -42,6 +42,7 @@ namespace BlackBox
 
             if (!recording)
             {
+                if (viewer == null) { Logger.LogWarning("BlackBox: viewer was destroyed; creating a new one"); viewer = ViewerWindow.Create(Logger); }
                 // Library first: Shift+F8 would otherwise also count as F8.
                 if (openLibrary.Value.IsDown()) Library.Open(Library.IndexPath, Logger);
                 else if (openLatest.Value.IsDown())

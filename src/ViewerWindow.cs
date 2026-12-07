@@ -92,6 +92,14 @@ namespace BlackBox
         {
             Library.Rebuild(log);
             if (Library.Rows.Count == 0) { log.LogInfo("BlackBox: no replays yet"); return; }
+            if (root == null)
+            {
+                // Something destroyed the canvas (seen after returning to the menu): build it again,
+                // and reload so the new map image gets its sprite.
+                log.LogWarning("BlackBox: viewer canvas was destroyed; rebuilding it");
+                Build();
+                pb = null;
+            }
             root.SetActive(true);
             // Show the newest raid, unless nothing new was saved since last time: then resume where you were.
             string latest = Library.Rows[0].json;
