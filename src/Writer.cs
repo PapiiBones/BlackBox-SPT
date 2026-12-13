@@ -22,7 +22,12 @@ namespace BlackBox
             File.WriteAllText(Path.Combine(outDir, stamp + ".json"), data);
 
             string mapCfg = "null", svg = "";
-            FindMap(raid.map, root, log, ref mapCfg, ref svg);
+            var map = MapArt.Find(raid.map, root, log);
+            if (map != null)
+            {
+                svg = MapArt.SvgText(map);
+                mapCfg = new JObject { ["name"] = map.Name, ["rotation"] = map.Rotation, ["bounds"] = map.Bounds }.ToString(Formatting.None);
+            }
 
             string template = File.ReadAllText(Path.Combine(Path.GetDirectoryName(pluginDll), "viewer.html"));
             string html = template
@@ -36,41 +41,6 @@ namespace BlackBox
 
         // JSON goes inside a <script> block, so "</" must not close it early.
         static string Script(string json) { return json.Replace("</", "<\\/"); }
-
-        static void FindMap(string location, string root, ManualLogSource log, ref string mapCfg, ref string svg)
-        {
-            string dm = Path.Combine(root, "BepInEx", "plugins", "mpstark-dynamicmaps");
-            string maps = Path.Combine(dm, "Maps");
-            if (!Directory.Exists(maps)) { log.LogWarning("BlackBox: Dynamic Maps not found; replay will have no map art"); return; }
-
-            foreach (var file in Directory.GetFiles(maps, "*.jsonc", SearchOption.AllDirectories))
-            {
-                JObject cfg;
-                try { cfg = JObject.Parse(File.ReadAllText(file)); } catch { continue; }
-                var names = cfg["MapInternalNames"] as JArray;
-                if (names == null || !names.Any(n => string.Equals((string)n, location, StringComparison.OrdinalIgnoreCase))) continue;
-
-                int level = (int?)cfg["DefaultLevel"] ?? 0;
-                JObject layer = null;
-                foreach (var prop in ((JObject)cfg["Layers"]).Properties())
-                    if ((int?)prop.Value["Level"] == level) { layer = (JObject)prop.Value; break; }
-                if (layer == null) return;
-
-                string svgPath = Path.Combine(dm, ((string)layer["ImagePath"]).Replace('/', Path.DirectorySeparatorChar));
-                string text = File.ReadAllText(svgPath);
-                int start = text.IndexOf("<svg", StringComparison.OrdinalIgnoreCase);
-                svg = start >= 0 ? text.Substring(start) : text;
-
-                mapCfg = new JObject
-                {
-                    ["name"] = cfg["DisplayName"],
-                    ["rotation"] = cfg["CoordinateRotation"] ?? 0,
-                    ["bounds"] = layer["ImageBounds"] ?? cfg["Bounds"]
-                }.ToString(Formatting.None);
-                return;
-            }
-            log.LogWarning("BlackBox: no Dynamic Maps entry for " + location);
-        }
 
         static void FillWeaponNames(Raid raid, string root, ManualLogSource log)
         {
