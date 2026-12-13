@@ -19,7 +19,7 @@ namespace BlackBox
         ManualLogSource log;
         GameObject root;
         RectTransform viewport, mapRect;
-        Image mapImage;
+        Unity.VectorGraphics.SVGImage mapImage;   // not Image: Image drops the vector sprite's vertex colours and draws it all white
         Overlay overlay;
 
         Playback pb;
@@ -62,8 +62,7 @@ namespace BlackBox
 
             mapRect = Child("Map", viewport);
             mapRect.anchorMin = mapRect.anchorMax = mapRect.pivot = new Vector2(0.5f, 0.5f);
-            mapImage = mapRect.gameObject.AddComponent<Image>();
-            mapImage.useSpriteMesh = true;
+            mapImage = mapRect.gameObject.AddComponent<Unity.VectorGraphics.SVGImage>();
             mapImage.raycastTarget = false;
 
             overlay = Child("Overlay", mapRect).gameObject.AddComponent<Overlay>();
